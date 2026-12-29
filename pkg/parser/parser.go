@@ -3,7 +3,6 @@
 package parser
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -11,23 +10,37 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/abcubed3/okf/pkg/bundle"
-	"gopkg.in/yaml.v3"
+	"github.com/abcubed3/okf/pkg/internal/links"
+	"github.com/abcubed3/okf/pkg/markdown"
 )
+
+const DefaultMaxFileSize = markdown.DefaultMaxFileSize // 10MB
+
+var citationLineRe = regexp.MustCompile(`^\[(\d+)\]\s+(?:\[([^\]]+)\]\(([^)]+)\)|(\S+))`)
 
 // ParseOptions configures the parser settings.
 type ParseOptions struct {
 	// MaxFileSize is the maximum allowed file size in bytes. Defaults to 10MB.
 	MaxFileSize int64
+	// UseGitignore enables matching against .gitignore files during bundle traversal.
+	UseGitignore bool
+	// UseOKFIgnore enables matching against .okfignore files during bundle traversal.
+	UseOKFIgnore bool
+	// IgnorePatterns holds additional gitignore-style glob patterns to exclude.
+	IgnorePatterns []string
 }
 
 // DefaultParseOptions returns sensible parsing defaults.
 func DefaultParseOptions() ParseOptions {
 	return ParseOptions{
-		MaxFileSize: 10 * 1024 * 1024, // 10MB
+		MaxFileSize:  DefaultMaxFileSize, // 10MB
+		UseGitignore: true,
+		UseOKFIgnore: true,
 	}
 }
 
@@ -41,7 +54,7 @@ func ParseBundle(ctx context.Context, rootPath string) (*bundle.Bundle, error) {
 // It parallelizes concept file parsing for scalability and restricts large files.
 func ParseBundleWithOptions(ctx context.Context, rootPath string, opts ParseOptions) (*bundle.Bundle, error) {
 	if opts.MaxFileSize <= 0 {
-		opts.MaxFileSize = 10 * 1024 * 1024 // Fallback/default to 10MB
+		opts.MaxFileSize = DefaultMaxFileSize // Fallback using default
 	}
 
 	absRoot, err := filepath.Abs(rootPath)
@@ -57,25 +70,59 @@ func ParseBundleWithOptions(ctx context.Context, rootPath string, opts ParseOpti
 		return nil, fmt.Errorf("root path is not a directory")
 	}
 
+	bundleRoot, err := links.OpenBundleRoot(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open bundle root: %w", err)
+	}
+	defer func() { _ = bundleRoot.Close() }()
+
 	b := bundle.NewBundle(absRoot)
 
 	type fileJob struct {
-		path      string
 		relPath   string
 		conceptID string
 		size      int64
+		isSymlink bool
 	}
 
 	var jobs []fileJob
 
+	walkRoot := bundleRoot.RealRoot()
+
+	ignoreMatcher, err := NewIgnoreMatcher(bundleRoot, opts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize ignore matcher: %w", err)
+	}
+
 	// 1. Walk directory sequentially to collect all candidate file paths (fast metadata-only check)
-	err = filepath.Walk(absRoot, func(path string, info os.FileInfo, err error) error {
+	err = filepath.Walk(walkRoot, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+
+		// Get relative path
+		relPath, err := filepath.Rel(walkRoot, path)
 		if err != nil {
 			return err
 		}
 
-		// Skip directories
+		// Skip dot-directories (.git, .okf, .okf_cache, etc.), node_modules, and ignored directories
 		if info.IsDir() {
+			if path != walkRoot {
+				name := info.Name()
+				if strings.HasPrefix(name, ".") || name == "node_modules" {
+					return filepath.SkipDir
+				}
+				if ignoreMatcher.Match(relPath, true) {
+					return filepath.SkipDir
+				}
+				if err := ignoreMatcher.LoadDir(relPath); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 
@@ -84,22 +131,47 @@ func ParseBundleWithOptions(ctx context.Context, rootPath string, opts ParseOpti
 			return nil
 		}
 
-		// Get relative path
-		relPath, err := filepath.Rel(absRoot, path)
-		if err != nil {
-			return err
+		if ignoreMatcher.Match(relPath, false) {
+			return nil
 		}
+
+		isSymlink := info.Mode()&os.ModeSymlink != 0
 
 		filename := filepath.Base(relPath)
 		// Skip reserved files from being parsed as regular concepts.
-		// However, the root index.md might contain okf_version, so extract it.
+		// Record index.md and log.md files for metadata extraction, structural conformance, and link checks.
 		if filename == "index.md" || filename == "log.md" {
-			if relPath == "index.md" {
-				if f, err := os.Open(path); err == nil {
-					if c, parseErr := ParseConceptReader(f, relPath, "index"); parseErr == nil {
-						b.OKFVersion = c.Frontmatter.OKFVersion
+			relSlash := filepath.ToSlash(relPath)
+			id := strings.TrimSuffix(relSlash, ".md")
+			var reservedDoc *bundle.Concept
+			if !isSymlink && info.Size() > opts.MaxFileSize {
+				reservedDoc = &bundle.Concept{
+					ID:         id,
+					Path:       relPath,
+					ParseError: fmt.Sprintf("file size %d bytes exceeds the limit of %d bytes", info.Size(), opts.MaxFileSize),
+				}
+			} else {
+				doc, parseErr := parseContainedMarkdownFile(bundleRoot, relPath, opts.MaxFileSize)
+				c := conceptFromMarkdownDoc(doc, id)
+				if parseErr != nil {
+					if c == nil {
+						c = &bundle.Concept{ID: id, Path: relPath}
 					}
-					f.Close()
+					c.ParseError = parseErr.Error()
+				}
+				reservedDoc = c
+			}
+			if reservedDoc != nil {
+				if filename == "index.md" {
+					if relSlash == "index.md" && reservedDoc.ParseError == "" {
+						b.OKFVersion = reservedDoc.Frontmatter.OKFVersion
+						b.Title = reservedDoc.Frontmatter.Title
+						b.Description = reservedDoc.Frontmatter.Desc
+						b.License = reservedDoc.Frontmatter.License
+					}
+					b.IndexFiles[relSlash] = reservedDoc
+				} else {
+					b.LogFiles[relSlash] = reservedDoc
 				}
 			}
 			return nil
@@ -108,17 +180,24 @@ func ParseBundleWithOptions(ctx context.Context, rootPath string, opts ParseOpti
 		// Calculate Concept ID (relative path without .md)
 		conceptID := strings.TrimSuffix(filepath.ToSlash(relPath), ".md")
 		jobs = append(jobs, fileJob{
-			path:      path,
 			relPath:   relPath,
 			conceptID: conceptID,
 			size:      info.Size(),
+			isSymlink: isSymlink,
 		})
 
 		return nil
 	})
 
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, fmt.Errorf("error walking bundle path: %w", err)
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
 
 	if len(jobs) == 0 {
@@ -126,10 +205,7 @@ func ParseBundleWithOptions(ctx context.Context, rootPath string, opts ParseOpti
 	}
 
 	// 2. Setup parallel parsing workers
-	numWorkers := runtime.NumCPU()
-	if numWorkers > len(jobs) {
-		numWorkers = len(jobs)
-	}
+	numWorkers := min(runtime.NumCPU(), len(jobs))
 
 	jobsChan := make(chan fileJob, len(jobs))
 	resultsChan := make(chan *bundle.Concept, len(jobs))
@@ -137,7 +213,7 @@ func ParseBundleWithOptions(ctx context.Context, rootPath string, opts ParseOpti
 	var wg sync.WaitGroup
 	wg.Add(numWorkers)
 
-	for i := 0; i < numWorkers; i++ {
+	for range numWorkers {
 		go func() {
 			defer wg.Done()
 			for {
@@ -149,7 +225,7 @@ func ParseBundleWithOptions(ctx context.Context, rootPath string, opts ParseOpti
 						return
 					}
 					var concept *bundle.Concept
-					if job.size > opts.MaxFileSize {
+					if !job.isSymlink && job.size > opts.MaxFileSize {
 						parseErr := fmt.Errorf("file size %d bytes exceeds the limit of %d bytes", job.size, opts.MaxFileSize)
 						concept = &bundle.Concept{
 							ID:         job.conceptID,
@@ -157,14 +233,15 @@ func ParseBundleWithOptions(ctx context.Context, rootPath string, opts ParseOpti
 							ParseError: parseErr.Error(),
 						}
 					} else {
-						var parseErr error
-						concept, parseErr = ParseConceptFile(job.path, job.relPath, job.conceptID)
+						doc, parseErr := parseContainedMarkdownFile(bundleRoot, job.relPath, opts.MaxFileSize)
 						if parseErr != nil {
 							concept = &bundle.Concept{
 								ID:         job.conceptID,
 								Path:       job.relPath,
 								ParseError: parseErr.Error(),
 							}
+						} else {
+							concept = conceptFromMarkdownDoc(doc, job.conceptID)
 						}
 					}
 					select {
@@ -189,92 +266,88 @@ func ParseBundleWithOptions(ctx context.Context, rootPath string, opts ParseOpti
 		close(resultsChan)
 	}()
 
-	// Collect parsed concepts
+	// Collect parsed concepts; per OKF v0.3 §4.1 & §11, non-reserved .md files without
+	// parseable YAML errors that lack frontmatter or a non-empty 'type' field (such as
+	// README.md, AGENTS.md, CONTRIBUTING.md, or SKILL.md) are skipped as non-concepts.
 	for concept := range resultsChan {
+		if concept.ParseError != "" {
+			b.Concepts[concept.ID] = concept
+			continue
+		}
+		if !concept.HasFrontmatter || strings.TrimSpace(concept.Frontmatter.Type) == "" {
+			b.SkippedFiles = append(b.SkippedFiles, filepath.ToSlash(concept.Path))
+			continue
+		}
 		b.Concepts[concept.ID] = concept
+	}
+	slices.Sort(b.SkippedFiles)
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
 
 	return b, nil
 }
 
-// ParseConceptFile reads a single file from the filesystem and splits it into frontmatter and body.
-func ParseConceptFile(fullPath, relPath, conceptID string) (*bundle.Concept, error) {
-	file, err := os.Open(fullPath)
+func parseContainedMarkdownFile(bundleRoot *links.BundleRoot, relPath string, maxFileSize int64) (*markdown.Document[bundle.Frontmatter], error) {
+	f, err := bundleRoot.Open(relPath)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = f.Close() }()
 
-	return ParseConceptReader(file, relPath, conceptID)
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %q: %w", filepath.ToSlash(relPath), err)
+	}
+	if fi.IsDir() {
+		return nil, fmt.Errorf("path %q is a directory", filepath.ToSlash(relPath))
+	}
+	if fi.Size() > maxFileSize {
+		return nil, fmt.Errorf("file size %d bytes exceeds the limit of %d bytes", fi.Size(), maxFileSize)
+	}
+
+	return markdown.ParseReaderWithLimit[bundle.Frontmatter](f, relPath, maxFileSize)
+}
+
+// ParseConceptFile reads a single file from the filesystem and splits it into frontmatter and body.
+func ParseConceptFile(fullPath, relPath, conceptID string) (*bundle.Concept, error) {
+	doc, err := markdown.ParseFile[bundle.Frontmatter](fullPath, relPath)
+	return conceptFromMarkdownDoc(doc, conceptID), err
 }
 
 // ParseConceptReader parses from an io.Reader (useful for unit testing).
 // It extracts the YAML frontmatter block enclosed between "---" markers and retrieves the markdown body.
 func ParseConceptReader(r io.Reader, relPath, conceptID string) (*bundle.Concept, error) {
-	scanner := bufio.NewScanner(r)
-	var frontmatterLines []string
-	var bodyBuilder strings.Builder
+	doc, err := markdown.ParseReader[bundle.Frontmatter](r, relPath)
+	return conceptFromMarkdownDoc(doc, conceptID), err
+}
 
-	frontmatterChecked := false
-	hasFrontmatter := false
-
-	lineCount := 0
-	for scanner.Scan() {
-		line := scanner.Text()
-		lineCount++
-
-		if lineCount == 1 {
-			if strings.TrimSpace(line) == "---" {
-				hasFrontmatter = true
-				continue
+func conceptFromMarkdownDoc(doc *markdown.Document[bundle.Frontmatter], conceptID string) *bundle.Concept {
+	if doc == nil {
+		return nil
+	}
+	var citations []bundle.Citation
+	if doc.Body != "" {
+		citations = ParseCitationsFromMarkdown(doc.Body)
+		if doc.BodyStartLine > 1 {
+			offset := doc.BodyStartLine - 1
+			for i := range citations {
+				if citations[i].Line > 0 {
+					citations[i].Line += offset
+				}
 			}
-			// First line is not "---", so no frontmatter block exists
-			frontmatterChecked = true
-		}
-
-		if hasFrontmatter && !frontmatterChecked {
-			if strings.TrimSpace(line) == "---" {
-				frontmatterChecked = true
-				continue
-			}
-			frontmatterLines = append(frontmatterLines, line)
-		} else {
-			if bodyBuilder.Len() > 0 {
-				bodyBuilder.WriteByte('\n')
-			}
-			bodyBuilder.WriteString(line)
 		}
 	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-
-	body := bodyBuilder.String()
-	citations := ParseCitationsFromMarkdown(body)
-
-	var fm bundle.Frontmatter
-	if hasFrontmatter {
-		fmContent := strings.Join(frontmatterLines, "\n")
-		err := yaml.Unmarshal([]byte(fmContent), &fm)
-		if err != nil {
-			// If YAML parsing fails, return the concept with the error, so validation can catch it
-			return &bundle.Concept{
-				ID:        conceptID,
-				Path:      relPath,
-				Body:      body,
-				Citations: citations,
-			}, fmt.Errorf("failed to parse frontmatter YAML: %w", err)
-		}
-	}
-
 	return &bundle.Concept{
-		ID:          conceptID,
-		Path:        relPath,
-		Frontmatter: fm,
-		Body:        body,
-		Citations:   citations,
-	}, nil
+		ID:             conceptID,
+		Path:           doc.Path,
+		Frontmatter:    doc.Frontmatter,
+		HasFrontmatter: doc.HasFrontmatter,
+		Body:           doc.Body,
+		BodyStartLine:  doc.BodyStartLine,
+		Citations:      citations,
+	}
 }
 
 // ParseCitationsFromMarkdown extracts concept citations from under the '# Citations' section.
@@ -283,13 +356,7 @@ func ParseCitationsFromMarkdown(body string) []bundle.Citation {
 	lines := strings.Split(body, "\n")
 	inCitations := false
 
-	// Regex matching:
-	// Group 1: Citation Number
-	// Group 2 & 3: Link title and Link URI (if formatted as [Title](URI))
-	// Group 4: Raw URI (if formatted as plain URL/path)
-	re := regexp.MustCompile(`^\[(\d+)\]\s+(?:\[([^\]]+)\]\(([^)]+)\)|(\S+))`)
-
-	for _, line := range lines {
+	for idx, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -307,7 +374,7 @@ func ParseCitationsFromMarkdown(body string) []bundle.Citation {
 		}
 
 		if inCitations {
-			matches := re.FindStringSubmatch(line)
+			matches := citationLineRe.FindStringSubmatch(line)
 			if len(matches) > 0 {
 				var numVal int
 				_, _ = fmt.Sscanf(matches[1], "%d", &numVal)
@@ -323,6 +390,7 @@ func ParseCitationsFromMarkdown(body string) []bundle.Citation {
 					Number: numVal,
 					Title:  title,
 					URI:    uri,
+					Line:   idx + 1,
 				})
 			}
 		}

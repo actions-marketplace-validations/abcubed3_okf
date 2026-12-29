@@ -14,7 +14,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi2"
 	"github.com/getkin/kin-openapi/openapi2conv"
 	"github.com/getkin/kin-openapi/openapi3"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // OpenAPIHarvester parses OpenAPI v2 (Swagger) and v3 specifications using getkin/kin-openapi.
@@ -280,12 +280,15 @@ func (h *OpenAPIHarvester) buildEndpointConcept(path, method string, op *openapi
 		ID:   conceptID,
 		Path: conceptPath,
 		Frontmatter: bundle.Frontmatter{
-			Type:      "API Endpoint",
-			Title:     title,
-			Desc:      desc,
-			Resource:  path,
-			Tags:      []string{"api", "endpoint", strings.ToLower(method)},
-			Timestamp: timestamp,
+			Type:     "API Endpoint",
+			Title:    title,
+			Desc:     desc,
+			Resource: path,
+			Tags:     []string{"api", "endpoint", strings.ToLower(method)},
+			Generated: &bundle.ActorInfo{
+				By: "okf-harvester/v0.3",
+				At: timestamp,
+			},
 		},
 		Body: body.String(),
 	}

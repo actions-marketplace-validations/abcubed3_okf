@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/okf/pkg/bundle"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // stateDirName is the hidden subdirectory inside the bundle root used for OKF internal metadata.
@@ -37,15 +37,26 @@ type ConceptState struct {
 	// LastPushed maps connector name → timestamp of the last successful push.
 	LastPushed map[string]time.Time `json:"last_pushed,omitempty"`
 
+	// RemoteRevisions maps connector name → remote revision marker
+	// (modifiedTime, last_edited_time, version.number, fields.updated).
+	RemoteRevisions map[string]string `json:"remote_revisions,omitempty"`
+
 	// LastPulledHash is the SHA-256 of the concept content the last time it was
 	// written to disk from a pull operation. Used to skip writing unchanged files.
 	LastPulledHash string `json:"last_pulled_hash,omitempty"`
+
+	// LastPulledHashes maps connector name → SHA-256 of the concept content
+	// last pulled from that connector.
+	LastPulledHashes map[string]string `json:"last_pulled_hashes,omitempty"`
 }
 
 // State is the full persisted sync state for the bundle.
 type State struct {
 	// LastSync is the time the last full sync cycle completed.
 	LastSync time.Time `json:"last_sync"`
+
+	// ConnectorLastSync maps connector name → timestamp of the last successful pull.
+	ConnectorLastSync map[string]time.Time `json:"connector_last_sync,omitempty"`
 
 	// Concepts maps OKF concept ID → per-concept sync state.
 	Concepts map[string]*ConceptState `json:"concepts"`
@@ -54,9 +65,10 @@ type State struct {
 // StateManager manages loading, mutation, and persistence of sync state.
 // All methods are safe for concurrent use.
 type StateManager struct {
-	path  string
-	state *State
-	mu    sync.RWMutex
+	path           string
+	state          *State
+	mu             sync.RWMutex
+	legacyMigrated bool
 }
 
 // NewStateManager creates a StateManager whose state file lives in
@@ -66,7 +78,8 @@ func NewStateManager(bundlePath string) *StateManager {
 	return &StateManager{
 		path: filepath.Join(stateDir, stateFileName),
 		state: &State{
-			Concepts: make(map[string]*ConceptState),
+			ConnectorLastSync: make(map[string]time.Time),
+			Concepts:          make(map[string]*ConceptState),
 		},
 	}
 }
@@ -88,9 +101,51 @@ func (sm *StateManager) Load() error {
 		return fmt.Errorf("failed to parse sync state: %w", err)
 	}
 
-	// Ensure the top-level map is always initialised (handles legacy state files).
+	// Ensure top-level maps are always initialised (handles legacy state files).
 	if sm.state.Concepts == nil {
 		sm.state.Concepts = make(map[string]*ConceptState)
+	}
+	if sm.state.ConnectorLastSync == nil {
+		sm.state.ConnectorLastSync = make(map[string]time.Time)
+	}
+
+	// Scrub legacy synthetic stub entries (<connector>-<conceptID>) and their ContentHashes.
+	for conceptID, cs := range sm.state.Concepts {
+		if cs == nil {
+			continue
+		}
+		for _, conn := range []string{"notion", "confluence", "jira"} {
+			if extID, ok := cs.ExternalIDs[conn]; ok && extID == conn+"-"+conceptID {
+				delete(cs.ExternalIDs, conn)
+				delete(cs.ContentHashes, conn)
+			}
+		}
+	}
+
+	// Migrate legacy state files that only persisted a global LastSync timestamp:
+	// seed ConnectorLastSync only for connectors already referenced in Concepts.
+	if len(sm.state.ConnectorLastSync) == 0 && !sm.state.LastSync.IsZero() {
+		for _, cs := range sm.state.Concepts {
+			if cs == nil {
+				continue
+			}
+			for conn, val := range cs.ExternalIDs {
+				if val != "" {
+					sm.state.ConnectorLastSync[conn] = sm.state.LastSync
+				}
+			}
+			for conn, val := range cs.RemoteRevisions {
+				if val != "" {
+					sm.state.ConnectorLastSync[conn] = sm.state.LastSync
+				}
+			}
+			for conn, val := range cs.LastPulledHashes {
+				if val != "" {
+					sm.state.ConnectorLastSync[conn] = sm.state.LastSync
+				}
+			}
+		}
+		sm.legacyMigrated = true
 	}
 	return nil
 }
@@ -141,6 +196,12 @@ func (sm *StateManager) conceptState(conceptID string) *ConceptState {
 	}
 	if cs.LastPushed == nil {
 		cs.LastPushed = make(map[string]time.Time)
+	}
+	if cs.RemoteRevisions == nil {
+		cs.RemoteRevisions = make(map[string]string)
+	}
+	if cs.LastPulledHashes == nil {
+		cs.LastPulledHashes = make(map[string]string)
 	}
 	return cs
 }
@@ -201,6 +262,61 @@ func (sm *StateManager) SetLastPulledHash(conceptID, hash string) {
 	sm.conceptState(conceptID).LastPulledHash = hash
 }
 
+// GetRemoteRevision returns the last recorded remote revision marker for conceptID+connectorName.
+func (sm *StateManager) GetRemoteRevision(conceptID, connectorName string) string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if cs, ok := sm.state.Concepts[conceptID]; ok && cs.RemoteRevisions != nil {
+		return cs.RemoteRevisions[connectorName]
+	}
+	return ""
+}
+
+// SetRemoteRevision records the remote revision marker for conceptID+connectorName.
+func (sm *StateManager) SetRemoteRevision(conceptID, connectorName, rev string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.conceptState(conceptID).RemoteRevisions[connectorName] = rev
+}
+
+// GetLastPulledHashFor returns the last pulled hash for conceptID from connectorName
+// (falling back to the scalar LastPulledHash for backward compatibility).
+func (sm *StateManager) GetLastPulledHashFor(conceptID, connectorName string) string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if cs, ok := sm.state.Concepts[conceptID]; ok {
+		if h, exists := cs.LastPulledHashes[connectorName]; exists {
+			return h
+		}
+		return cs.LastPulledHash
+	}
+	return ""
+}
+
+// SetLastPulledHashFor records the last pulled hash for conceptID from connectorName.
+func (sm *StateManager) SetLastPulledHashFor(conceptID, connectorName, hash string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	cs := sm.conceptState(conceptID)
+	cs.LastPulledHash = hash
+	cs.LastPulledHashes[connectorName] = hash
+}
+
+// FindConceptByExternalID performs a reverse lookup from (connectorName, externalID) to conceptID.
+func (sm *StateManager) FindConceptByExternalID(connectorName, externalID string) string {
+	if externalID == "" {
+		return ""
+	}
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	for conceptID, cs := range sm.state.Concepts {
+		if cs != nil && cs.ExternalIDs[connectorName] == externalID {
+			return conceptID
+		}
+	}
+	return ""
+}
+
 // ─── Global accessors ─────────────────────────────────────────────────────────
 
 // GetLastSync returns the timestamp of the last completed full sync cycle.
@@ -215,6 +331,54 @@ func (sm *StateManager) UpdateLastSync(t time.Time) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.state.LastSync = t
+}
+
+// GetConnectorLastSync returns the timestamp of the last successful pull for connectorName.
+// When ConnectorLastSync has no entry for connectorName on an unmigrated legacy state,
+// it falls back to the legacy global LastSync only if Concepts already references connectorName
+// in ExternalIDs, RemoteRevisions, or LastPulledHashes; otherwise it returns a zero time.Time.
+func (sm *StateManager) GetConnectorLastSync(connectorName string) time.Time {
+	if connectorName == "" {
+		return time.Time{}
+	}
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if t, ok := sm.state.ConnectorLastSync[connectorName]; ok && !t.IsZero() {
+		return t
+	}
+	if !sm.legacyMigrated && len(sm.state.ConnectorLastSync) == 0 && !sm.state.LastSync.IsZero() && sm.hasConnectorHistoryLocked(connectorName) {
+		return sm.state.LastSync
+	}
+	return time.Time{}
+}
+
+// UpdateConnectorLastSync records the timestamp of the last successful pull for connectorName.
+func (sm *StateManager) UpdateConnectorLastSync(connectorName string, t time.Time) {
+	if connectorName == "" {
+		return
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.state.ConnectorLastSync == nil {
+		sm.state.ConnectorLastSync = make(map[string]time.Time)
+	}
+	sm.state.ConnectorLastSync[connectorName] = t
+}
+
+// hasConnectorHistoryLocked reports whether any concept records state for connectorName.
+// Caller must hold at least sm.mu.RLock.
+func (sm *StateManager) hasConnectorHistoryLocked(connectorName string) bool {
+	for _, cs := range sm.state.Concepts {
+		if cs == nil {
+			continue
+		}
+		if cs.ExternalIDs[connectorName] != "" ||
+			cs.RemoteRevisions[connectorName] != "" ||
+			cs.LastPulledHashes[connectorName] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // ─── Hashing ──────────────────────────────────────────────────────────────────

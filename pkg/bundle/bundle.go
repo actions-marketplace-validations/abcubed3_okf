@@ -12,15 +12,29 @@ type Bundle struct {
 	Path string
 	// Concepts maps each unique Concept ID (e.g., "tables/users") to its Concept data.
 	Concepts map[string]*Concept
+	// IndexFiles maps bundle-relative slash paths (e.g., "index.md", "apis/index.md") to parsed index documents.
+	IndexFiles map[string]*Concept
+	// LogFiles maps bundle-relative slash paths (e.g., "log.md", "apis/log.md") to parsed log documents.
+	LogFiles map[string]*Concept
+	// SkippedFiles lists bundle-relative slash paths of non-concept Markdown files ignored per OKF v0.3 §11.
+	SkippedFiles []string
 	// OKFVersion is the targeted OKF version declared in the bundle-root index.md frontmatter.
 	OKFVersion string
+	// Title is the optional bundle title declared in the bundle-root index.md frontmatter (OKF v0.3 §8.1).
+	Title string
+	// Description is the optional bundle description declared in the bundle-root index.md frontmatter (OKF v0.3 §8.1).
+	Description string
+	// License is the optional SPDX/usage license declared in the bundle-root index.md frontmatter (OKF v0.3 §8.1).
+	License string
 }
 
 // NewBundle initializes a new empty Bundle with the given root path.
 func NewBundle(path string) *Bundle {
 	return &Bundle{
-		Path:     path,
-		Concepts: make(map[string]*Concept),
+		Path:       path,
+		Concepts:   make(map[string]*Concept),
+		IndexFiles: make(map[string]*Concept),
+		LogFiles:   make(map[string]*Concept),
 	}
 }
 
@@ -85,7 +99,7 @@ func (b *Bundle) ConceptsByType(t string) []*Concept {
 func (b *Bundle) ConceptsByStatus(status string) []*Concept {
 	var results []*Concept
 	for _, c := range b.Concepts {
-		if strings.EqualFold(c.Frontmatter.Status, status) {
+		if strings.EqualFold(string(c.Frontmatter.Status), status) {
 			results = append(results, c)
 		}
 	}
@@ -95,11 +109,20 @@ func (b *Bundle) ConceptsByStatus(status string) []*Concept {
 	return results
 }
 
-// ConceptsByTrustTier returns all concepts matching a given trust tier ("certified", "human", "automated", "unverified"), sorted by ID.
+// ConceptsByTrustTier returns all concepts matching a given trust tier ("human-reviewed", "machine-confirmed", "unverified"), sorted by ID.
+// For backwards compatibility, it normalizes legacy aliases ("human" -> "human-reviewed", "automated"/"machine" -> "machine-confirmed", "certified" -> "human-reviewed").
 func (b *Bundle) ConceptsByTrustTier(tier string) []*Concept {
+	target := strings.ToLower(strings.TrimSpace(tier))
+	switch target {
+	case "human", "certified":
+		target = TrustTierHumanReviewed
+	case "automated", "machine":
+		target = TrustTierMachineConfirmed
+	}
+
 	var results []*Concept
 	for _, c := range b.Concepts {
-		if strings.EqualFold(c.TrustTier(), tier) {
+		if strings.EqualFold(c.TrustTier(), target) {
 			results = append(results, c)
 		}
 	}
@@ -108,4 +131,3 @@ func (b *Bundle) ConceptsByTrustTier(tier string) []*Concept {
 	})
 	return results
 }
-

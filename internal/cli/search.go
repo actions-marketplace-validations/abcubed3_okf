@@ -13,21 +13,23 @@ import (
 func RunSearch(args []string) error {
 	query := ""
 	tag := ""
-	host := "http://localhost:8080"
+	host := ""
 	apiKey := ""
 
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	fs.StringVar(&tag, "tag", "", "Filter search by tag")
-	fs.StringVar(&host, "host", host, "OKF Hub host URL")
+	fs.StringVar(&host, "host", "", "OKF Hub host URL (overrides OKF_HUB_HOST and ~/.okf/config.json)")
 	fs.StringVar(&apiKey, "api-key", "", "OKF Hub API Key")
-	if err := fs.Parse(args); err != nil {
+	positional, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
 		return err
 	}
 
-	if fs.NArg() > 0 {
-		query = fs.Arg(0)
+	if len(positional) > 0 {
+		query = positional[0]
 	}
 
+	host = config.GetHost(host)
 	apiKey = config.GetAPIKey(apiKey)
 
 	results, err := search.SearchBundles(query, tag, host, apiKey)

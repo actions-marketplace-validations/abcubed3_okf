@@ -1,9 +1,10 @@
+// Package pull downloads remote OKF Hub bundles and writes concepts to local Markdown files.
 package pull
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -11,7 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"github.com/abcubed3/okf/pkg/hubclient"
+	"github.com/abcubed3/okf/pkg/internal/links"
+	"github.com/abcubed3/okf/pkg/markdown"
 )
 
 // ConceptResponse matches the Hub API concept structure
@@ -25,29 +28,19 @@ type ConceptResponse struct {
 
 // PullBundle downloads a remote bundle into the local .okf_cache directory
 func PullBundle(hubURI, host, apiKey string) error {
-	// Parse hub://<bundle_id>
-	if !strings.HasPrefix(hubURI, "hub://") {
-		return fmt.Errorf("invalid URI format: must start with hub://")
-	}
-
-	bundleID := strings.TrimPrefix(hubURI, "hub://")
-	// If it has multiple segments, assume the first segment is the bundle ID for now.
-	// Actually, based on previous design, bundleID can be "namespace/bundle" like "stripe/api"
-	// So we pass the entire remainder as the bundleID.
-
-	apiURL := fmt.Sprintf("%s/api/concepts?bundle=%s", host, url.QueryEscape(bundleID))
-
-	req, err := http.NewRequest("GET", apiURL, nil)
+	bundleID, _, err := links.ParseHubURI(hubURI)
 	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
+		return err
 	}
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+
+	pathAndQuery := fmt.Sprintf("/api/concepts?bundle=%s", url.QueryEscape(bundleID))
+	req, err := hubclient.NewRequest(context.Background(), http.MethodGet, host, pathAndQuery, apiKey, nil)
+	if err != nil {
+		return err
 	}
 
 	fmt.Printf("Pulling OKF bundle '%s' from Hub...\n", bundleID)
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := hubclient.Do(nil, req, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("network error during pull: %w", err)
 	}
@@ -57,7 +50,7 @@ func PullBundle(hubURI, host, apiKey string) error {
 		return fmt.Errorf("hub returned error code: %d", resp.StatusCode)
 	}
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := hubclient.ReadBounded(resp.Body, hubclient.MaxResponseBytes)
 	if err != nil {
 		return fmt.Errorf("failed to read hub response: %w", err)
 	}
@@ -66,10 +59,10 @@ func PullBundle(hubURI, host, apiKey string) error {
 
 	// Try unmarshaling as wrapped response {"concepts": [...], "links": [...]}
 	var wrapper struct {
-		Concepts []ConceptResponse `json:"concepts"`
+		Concepts *[]ConceptResponse `json:"concepts"`
 	}
-	if err := json.Unmarshal(bodyBytes, &wrapper); err == nil && len(wrapper.Concepts) > 0 {
-		concepts = wrapper.Concepts
+	if err := json.Unmarshal(bodyBytes, &wrapper); err == nil && wrapper.Concepts != nil {
+		concepts = *wrapper.Concepts
 	} else {
 		// Fallback to flat array
 		if err := json.Unmarshal(bodyBytes, &concepts); err != nil {
@@ -84,7 +77,11 @@ func PullBundle(hubURI, host, apiKey string) error {
 
 	// Create local directory in the current working directory
 	cacheDir := bundleID
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+	absCacheDir, err := filepath.Abs(cacheDir)
+	if err != nil {
+		return fmt.Errorf("failed to resolve directory: %w", err)
+	}
+	if err := os.MkdirAll(absCacheDir, 0755); err != nil {
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
 
@@ -103,14 +100,17 @@ func PullBundle(hubURI, host, apiKey string) error {
 			Resource:    c.Resource,
 		}
 
-		yamlData, err := yaml.Marshal(fm)
+		body := fmt.Sprintf("# %s\n\n%s\n", c.Title, c.Description)
+		content, err := markdown.Render(fm, body)
 		if err != nil {
 			fmt.Printf("Failed to marshal frontmatter for concept %s: %v\n", c.ID, err)
 			continue
 		}
-
-		content := fmt.Sprintf("---\n%s---\n\n# %s\n\n%s\n", yamlData, c.Title, c.Description)
-		filePath := filepath.Join(cacheDir, c.ID+".md")
+		filePath := filepath.Join(absCacheDir, filepath.FromSlash(c.ID)+".md")
+		if !strings.HasPrefix(filePath, absCacheDir+string(os.PathSeparator)) {
+			fmt.Printf("Skipping unsafe concept path outside bundle root: %s\n", c.ID)
+			continue
+		}
 
 		// Create subdirectories if concept ID has slashes
 		if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {

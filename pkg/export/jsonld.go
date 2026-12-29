@@ -3,6 +3,8 @@ package export
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/abcubed3/okf/pkg/bundle"
@@ -10,8 +12,8 @@ import (
 
 // Graph represents a schema.org JSON-LD Graph container.
 type Graph struct {
-	Context string        `json:"@context"`
-	Graph   []interface{} `json:"@graph"`
+	Context string `json:"@context"`
+	Graph   []any  `json:"@graph"`
 }
 
 // PropertyValue represents a schema.org PropertyValue for columns/fields.
@@ -29,6 +31,7 @@ type Dataset struct {
 	Name             string          `json:"name"`
 	Description      string          `json:"description,omitempty"`
 	Identifier       string          `json:"identifier,omitempty"`
+	License          string          `json:"license,omitempty"`
 	VariableMeasured []PropertyValue `json:"variableMeasured,omitempty"`
 	Keywords         []string        `json:"keywords,omitempty"`
 	DateModified     string          `json:"dateModified,omitempty"`
@@ -41,6 +44,7 @@ type WebAPI struct {
 	Name          string   `json:"name"`
 	Description   string   `json:"description,omitempty"`
 	Documentation string   `json:"documentation,omitempty"`
+	License       string   `json:"license,omitempty"`
 	Keywords      []string `json:"keywords,omitempty"`
 	DateModified  string   `json:"dateModified,omitempty"`
 }
@@ -52,15 +56,32 @@ type TechArticle struct {
 	Name         string   `json:"name"`
 	Description  string   `json:"description,omitempty"`
 	ArticleBody  string   `json:"articleBody,omitempty"`
+	License      string   `json:"license,omitempty"`
 	Keywords     []string `json:"keywords,omitempty"`
 	DateModified string   `json:"dateModified,omitempty"`
 }
 
+// JSONLDOptions configures how a bundle is serialized to Schema.org JSON-LD.
+type JSONLDOptions struct {
+	IncludeArticleBody bool
+	Compact            bool
+}
+
 // ExportBundleToJSONLD serializes all concepts in an OKF Bundle to schema.org JSON-LD.
 func ExportBundleToJSONLD(b *bundle.Bundle) ([]byte, error) {
-	graphList := make([]interface{}, 0, len(b.Concepts))
+	return ExportBundleToJSONLDWithOptions(b, JSONLDOptions{
+		IncludeArticleBody: true,
+		Compact:            false,
+	})
+}
 
-	for _, c := range b.Concepts {
+// ExportBundleToJSONLDWithOptions serializes all concepts in an OKF Bundle to schema.org JSON-LD
+// according to the provided options.
+func ExportBundleToJSONLDWithOptions(b *bundle.Bundle, opts JSONLDOptions) ([]byte, error) {
+	graphList := make([]any, 0, len(b.Concepts))
+
+	for _, id := range slices.Sorted(maps.Keys(b.Concepts)) {
+		c := b.Concepts[id]
 		if c.ParseError != "" {
 			continue
 		}
@@ -74,6 +95,13 @@ func ExportBundleToJSONLD(b *bundle.Bundle) ([]byte, error) {
 		desc := c.Frontmatter.Desc
 		tags := c.Frontmatter.Tags
 		timestamp := c.Frontmatter.Timestamp
+		if timestamp == "" && c.Frontmatter.Generated != nil {
+			timestamp = c.Frontmatter.Generated.At
+		}
+		license := b.License
+		if c.Frontmatter.License != "" {
+			license = c.Frontmatter.License
+		}
 
 		// Determine the mapping based on Type
 		isTable := strings.Contains(strings.ToLower(cType), "table")
@@ -87,6 +115,7 @@ func ExportBundleToJSONLD(b *bundle.Bundle) ([]byte, error) {
 				Name:             title,
 				Description:      desc,
 				Identifier:       c.Frontmatter.Resource,
+				License:          license,
 				VariableMeasured: columns,
 				Keywords:         tags,
 				DateModified:     timestamp,
@@ -99,6 +128,7 @@ func ExportBundleToJSONLD(b *bundle.Bundle) ([]byte, error) {
 				Name:          title,
 				Description:   desc,
 				Documentation: c.Frontmatter.Resource,
+				License:       license,
 				Keywords:      tags,
 				DateModified:  timestamp,
 			}
@@ -109,9 +139,12 @@ func ExportBundleToJSONLD(b *bundle.Bundle) ([]byte, error) {
 				ID:           "okf://" + id,
 				Name:         title,
 				Description:  desc,
-				ArticleBody:  c.Body,
+				License:      license,
 				Keywords:     tags,
 				DateModified: timestamp,
+			}
+			if opts.IncludeArticleBody {
+				article.ArticleBody = c.Body
 			}
 			graphList = append(graphList, article)
 		}
@@ -122,14 +155,17 @@ func ExportBundleToJSONLD(b *bundle.Bundle) ([]byte, error) {
 		Graph:   graphList,
 	}
 
+	if opts.Compact {
+		return json.Marshal(g)
+	}
 	return json.MarshalIndent(g, "", "  ")
 }
 
 // parseColumnsFromMarkdown extracts a table's schema fields from the markdown body table.
 func parseColumnsFromMarkdown(body string) []PropertyValue {
 	var cols []PropertyValue
-	lines := strings.Split(body, "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(body, "\n")
+	for line := range lines {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") {
 			continue
@@ -161,8 +197,23 @@ func parseColumnsFromMarkdown(body string) []PropertyValue {
 	}
 	return cols
 }
+
+// GetJSONLDString returns the full indented Schema.org JSON-LD string for a bundle.
 func GetJSONLDString(b *bundle.Bundle) (string, error) {
 	bytes, err := ExportBundleToJSONLD(b)
+	if err != nil {
+		return "", err
+	}
+	return string(bytes), nil
+}
+
+// GetCompactMetadataJSONLD returns a compact Schema.org JSON-LD string for a bundle
+// with TechArticle bodies omitted.
+func GetCompactMetadataJSONLD(b *bundle.Bundle) (string, error) {
+	bytes, err := ExportBundleToJSONLDWithOptions(b, JSONLDOptions{
+		IncludeArticleBody: false,
+		Compact:            true,
+	})
 	if err != nil {
 		return "", err
 	}

@@ -8,18 +8,26 @@ import (
 	"path/filepath"
 
 	"github.com/abcubed3/okf/pkg/bundle"
-	"github.com/abcubed3/okf/pkg/harvester"
 	"github.com/abcubed3/okf/pkg/parser"
 )
 
 // RunDiff compares two bundles (local path or git remote) and prints structural changes.
 func RunDiff(args []string) error {
-	if len(args) < 2 {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: okf diff <bundle-path-a> <bundle-path-b>\n\nCompare two OKF bundles (local path or git remote) for structural changes.\n")
+	}
+	positional, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+
+	if len(positional) < 2 {
 		return fmt.Errorf("two bundle paths are required. Usage: okf diff <bundle-path-a> <bundle-path-b>")
 	}
 
-	pathA := args[0]
-	pathB := args[1]
+	pathA := positional[0]
+	pathB := positional[1]
 
 	localPathA, cleanupA, err := parser.ResolvePath(pathA)
 	if err != nil {
@@ -71,16 +79,27 @@ func RunMerge(args []string) error {
 	fs := flag.NewFlagSet("merge", flag.ContinueOnError)
 	strategy := fs.String("strategy", "union", "Merge strategy: 'union', 'ours', or 'theirs'")
 	output := fs.String("output", "", "Output directory for the merged bundle (defaults to source bundle path)")
-	if err := fs.Parse(args); err != nil {
+	positional, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
 		return err
 	}
 
-	if fs.NArg() < 2 {
+	if len(positional) < 2 {
 		return fmt.Errorf("two bundle paths are required. Usage: okf merge <bundle-path-source> <bundle-path-target> [flags]")
 	}
 
-	sourcePath := fs.Arg(0)
-	targetPath := fs.Arg(1)
+	sourcePath := positional[0]
+	targetPath := positional[1]
+
+	outPath := *output
+	if outPath == "" {
+		if parser.IsGitURL(sourcePath) {
+			return fmt.Errorf("cannot write merged bundle directly to remote Git URL %q (specify a local directory with --output)", sourcePath)
+		}
+		outPath = sourcePath
+	} else if parser.IsGitURL(outPath) {
+		return fmt.Errorf("--output cannot write directly to remote Git URL %q (specify a local directory)", outPath)
+	}
 
 	localSource, cleanupSource, err := parser.ResolvePath(sourcePath)
 	if err != nil {
@@ -120,32 +139,13 @@ func RunMerge(args []string) error {
 		return fmt.Errorf("error merging bundles: %w", err)
 	}
 
-	outPath := *output
-	if outPath == "" {
-		if parser.IsGitURL(sourcePath) {
-			fmt.Println("Warning: The source bundle is a remote Git URL and no --output was specified. Merged output will not be saved locally.")
-		}
-		outPath = sourcePath
-	}
-
-	localOut, cleanupOut, err := parser.ResolvePath(outPath)
-	if err != nil {
-		return fmt.Errorf("error resolving output path: %w", err)
-	}
-	defer cleanupOut()
-
-	absOut, err := filepath.Abs(localOut)
+	absOut, err := filepath.Abs(outPath)
 	if err != nil {
 		return fmt.Errorf("failed to resolve absolute output path: %w", err)
 	}
 
-	var concepts []*bundle.Concept
-	for _, c := range merged.Concepts {
-		concepts = append(concepts, c)
-	}
-
-	if err := harvester.WriteConcepts(concepts, absOut); err != nil {
-		return fmt.Errorf("failed to write merged concepts: %w", err)
+	if err := bundle.WriteBundle(merged, absOut); err != nil {
+		return fmt.Errorf("failed to write merged bundle: %w", err)
 	}
 
 	fmt.Printf("Successfully merged bundles! Written into %q\n", absOut)

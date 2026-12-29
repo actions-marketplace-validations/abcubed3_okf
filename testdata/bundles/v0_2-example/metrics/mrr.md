@@ -13,7 +13,7 @@ status: "stable"
 stale_after: "2027-01-01T00:00:00Z"
 
 sources:
-  - uri: "https://stripe.com/docs/billing/subscriptions"
+  - resource: "https://stripe.com/docs/billing/subscriptions"
     title: "Stripe Subscription Lifecycle Specs"
     author: "Billing Architecture Team"
     usage_count: 142
@@ -24,9 +24,8 @@ generated:
   at: "2026-08-01T12:00:00Z"
 
 verified:
-  - by: "lead-data-architect@company.com"
+  - by: "human:lead-data-architect@company.com"
     at: "2026-08-01T12:15:00Z"
-    tier: "human"
 ---
 
 # Monthly Recurring Revenue (MRR)
@@ -34,4 +33,5 @@ verified:
 MRR measures predictable subscription revenue components.
 
 ## Related Concepts
+
 - [MRR Calculation Query](../attestations/mrr_query.md)

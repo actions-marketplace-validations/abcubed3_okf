@@ -198,7 +198,7 @@ func TestConceptParseError(t *testing.T) {
 
 func makeLargeTestBundle() *Bundle {
 	b := NewBundle("/tmp/test-bundle")
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		id := fmt.Sprintf("tables/concept-%d", i)
 		var typ string
 		if i%2 == 0 {
@@ -222,24 +222,24 @@ func makeLargeTestBundle() *Bundle {
 
 func BenchmarkBundleListTypes(b *testing.B) {
 	bundle := makeLargeTestBundle()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for b.Loop() {
 		_ = bundle.ListTypes()
 	}
 }
 
 func BenchmarkBundleListTags(b *testing.B) {
 	bundle := makeLargeTestBundle()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for b.Loop() {
 		_ = bundle.ListTags()
 	}
 }
 
 func BenchmarkBundleConceptsByType(b *testing.B) {
 	bundle := makeLargeTestBundle()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for b.Loop() {
 		_ = bundle.ConceptsByType("PostgreSQL Table")
 	}
 }

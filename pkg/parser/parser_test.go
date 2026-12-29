@@ -88,6 +88,72 @@ Body`,
 	}
 }
 
+func TestParseConceptReaderSourceResource(t *testing.T) {
+	input := `---
+type: Metric
+sources:
+  - resource: ../references/source.md
+    title: Source document
+---
+Body`
+
+	concept, err := ParseConceptReader(strings.NewReader(input), "metrics/example.md", "metrics/example")
+	if err != nil {
+		t.Fatalf("ParseConceptReader returned error: %v", err)
+	}
+	if len(concept.Frontmatter.Sources) != 1 {
+		t.Fatalf("expected one source, got %d", len(concept.Frontmatter.Sources))
+	}
+	if got := concept.Frontmatter.Sources[0].Resource; got != "../references/source.md" {
+		t.Errorf("expected source resource %q, got %q", "../references/source.md", got)
+	}
+}
+
+func TestParseConceptReaderComputationPathFields(t *testing.T) {
+	input := `---
+type: Attested Computation
+runtime: bigquery
+computation: references/query.sql
+executor:
+  resource: references/run.md
+  receipt: [job_id, executed_sql]
+attester:
+  resource: references/attest.py
+parameters:
+  - name: year
+    type: integer
+    required: true
+---
+Body`
+
+	concept, err := ParseConceptReader(strings.NewReader(input), "computations/revenue.md", "computations/revenue")
+	if err != nil {
+		t.Fatalf("ParseConceptReader returned error: %v", err)
+	}
+	frontmatter := concept.Frontmatter
+	if frontmatter.Computation != "references/query.sql" {
+		t.Errorf("expected computation path %q, got %q", "references/query.sql", frontmatter.Computation)
+	}
+	if frontmatter.Executor == nil {
+		t.Fatal("expected executor frontmatter")
+	}
+	if frontmatter.Executor.Resource != "references/run.md" {
+		t.Errorf("expected executor resource %q, got %#v", "references/run.md", frontmatter.Executor)
+	}
+	if frontmatter.Attester == nil {
+		t.Fatal("expected attester frontmatter")
+	}
+	if frontmatter.Attester.Resource != "references/attest.py" {
+		t.Errorf("expected attester resource %q, got %#v", "references/attest.py", frontmatter.Attester)
+	}
+	if len(frontmatter.Executor.Receipt) != 2 || frontmatter.Executor.Receipt[0] != "job_id" {
+		t.Errorf("expected executor receipt fields to be parsed, got %#v", frontmatter.Executor.Receipt)
+	}
+	if len(frontmatter.Parameters) != 1 || frontmatter.Parameters[0].Name != "year" || !frontmatter.Parameters[0].Required {
+		t.Errorf("expected computation parameters to be parsed, got %#v", frontmatter.Parameters)
+	}
+}
+
 func TestDefaultParseOptions(t *testing.T) {
 	opts := DefaultParseOptions()
 	expectedMaxSize := int64(10 * 1024 * 1024)
@@ -224,8 +290,10 @@ func TestParseBundle_FileNotDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Close()
-	defer os.Remove(f.Name())
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
 
 	_, err = ParseBundle(context.Background(), f.Name())
 	if err == nil {
@@ -327,8 +395,7 @@ tags: [ecommerce, users]
 # Users Table
 Demographics information.`
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		r := strings.NewReader(input)
 		_, err := ParseConceptReader(r, "test.md", "test")
 		if err != nil {
@@ -340,7 +407,7 @@ Demographics information.`
 func BenchmarkParseBundle(b *testing.B) {
 	dir := b.TempDir()
 	// Set up 50 concept files
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		path := filepath.Join(dir, fmt.Sprintf("concepts/concept-%d.md", i))
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			b.Fatal(err)
@@ -351,11 +418,67 @@ func BenchmarkParseBundle(b *testing.B) {
 		}
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, err := ParseBundle(context.Background(), dir)
 		if err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestParseBundle_V03CoexistenceAndRootMetadata(t *testing.T) {
+	dir := t.TempDir()
+	writeMockConcept(t, dir, "index.md", "---\nokf_version: \"0.3\"\ntitle: \"Acme Bundle\"\ndescription: \"Curated knowledge.\"\nlicense: \"Apache-2.0\"\n---\n# Acme Bundle\n")
+	writeMockConcept(t, dir, "log.md", "# Update Log\n\n## 2026-11-18\n\n- **Creation**: Initialized.\n")
+	writeMockConcept(t, dir, "README.md", "# Repository README\n\nStandard GitHub README without frontmatter.\n")
+	writeMockConcept(t, dir, "AGENTS.md", "# Agent Instructions\n\nFollow repo conventions.\n")
+	writeMockConcept(t, dir, ".agents_public/SKILL.md", "---\nname: helper-skill\ndescription: A coding skill without an OKF type.\n---\n# Skill\n")
+	writeMockConcept(t, dir, "SKILL.md", "---\nname: okf-consume\ndescription: Companion skill.\n---\n# Consume\n")
+	writeMockConcept(t, dir, "metrics/mrr.md", "---\ntype: Metric\ntitle: MRR\n---\n# MRR\n")
+
+	b, err := ParseBundle(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("ParseBundle error: %v", err)
+	}
+	if len(b.Concepts) != 1 {
+		t.Fatalf("expected 1 concept (metrics/mrr), got %d: %v", len(b.Concepts), b.Concepts)
+	}
+	if _, ok := b.Concepts["metrics/mrr"]; !ok {
+		t.Errorf("expected metrics/mrr in Concepts")
+	}
+	if len(b.SkippedFiles) != 3 {
+		t.Errorf("expected 3 skipped files (AGENTS.md, README.md, SKILL.md), got %v", b.SkippedFiles)
+	}
+	if b.OKFVersion != "0.3" || b.Title != "Acme Bundle" || b.Description != "Curated knowledge." || b.License != "Apache-2.0" {
+		t.Errorf("unexpected root index metadata: ver=%q title=%q desc=%q license=%q", b.OKFVersion, b.Title, b.Description, b.License)
+	}
+	if lg, ok := b.LogFiles["log.md"]; !ok || lg.HasFrontmatter {
+		t.Errorf("expected log.md in LogFiles without frontmatter, got %+v", lg)
+	}
+}
+
+func TestParseConceptReader_IndentedDashInsideBlockScalar(t *testing.T) {
+	raw := `---
+type: Attestation
+title: Block Scalar Fence Test
+attestation:
+  query: |
+    SELECT 1
+    ---
+    SELECT 2
+  executor: BigQuery
+---
+
+# Body Heading
+`
+	c, err := ParseConceptReader(strings.NewReader(raw), "attestations/q.md", "attestations/q")
+	if err != nil {
+		t.Fatalf("expected indented '---' inside YAML block scalar not to close frontmatter early, got err: %v", err)
+	}
+	if c.Frontmatter.Attestation == nil || !strings.Contains(c.Frontmatter.Attestation.Query, "SELECT 2") {
+		t.Errorf("expected full multiline query including lines after indented '---', got: %+v", c.Frontmatter.Attestation)
+	}
+	if !strings.Contains(c.Body, "# Body Heading") {
+		t.Errorf("unexpected body: %q", c.Body)
 	}
 }

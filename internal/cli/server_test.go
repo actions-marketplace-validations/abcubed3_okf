@@ -1,9 +1,9 @@
 package cli
 
 import (
-	"context"
+	"net"
 	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,67 +24,158 @@ func TestRunServer_InvalidBundlePath(t *testing.T) {
 }
 
 func TestRunServer_RemoteFlag(t *testing.T) {
-	sampleDir, err := filepath.Abs("../../testdata/bundles/sample")
+	oldStdin := os.Stdin
+	r, w, err := os.Pipe()
 	if err != nil {
-		t.Fatalf("failed to resolve testdata path: %v", err)
+		t.Fatalf("pipe failed: %v", err)
 	}
+	os.Stdin = r
+	defer func() {
+		os.Stdin = oldStdin
+		_ = r.Close()
+		_ = w.Close()
+	}()
 
-	// proxyRemoteMCP blocks on context.Background().Done(). We can test that --remote parses cleanly
-	// and invokes proxyRemoteMCP by testing in a goroutine with timeout or custom context cancel if needed.
-	// For testing, run proxyRemoteMCP in goroutine and verify it starts without error.
 	done := make(chan error, 1)
 	go func() {
-		done <- RunServer([]string{"--bundle", sampleDir, "--remote"})
+		done <- RunServer([]string{"--bundle", "acme/core", "--remote"})
 	}()
 
 	select {
 	case err := <-done:
 		t.Fatalf("unexpected early termination of remote proxy: %v", err)
-	case <-time.After(100 * time.Millisecond):
-		// Proxy is running in background as expected
+	case <-time.After(50 * time.Millisecond):
+		// Close stdin to signal EOF and verify clean exit
+		_ = w.Close()
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("expected clean exit on stdin EOF, got: %v", err)
 	}
 }
 
-func captureStderr(f func()) string {
-	old := os.Stderr
-	r, w, _ := os.Pipe()
-	os.Stderr = w
-
-	f()
-
-	w.Close()
-	os.Stderr = old
-	var buf strings.Builder
-	b := make([]byte, 1024)
-	for {
-		n, err := r.Read(b)
-		if n > 0 {
-			buf.Write(b[:n])
-		}
-		if err != nil {
-			break
-		}
+func TestRunServer_RemoteValidation(t *testing.T) {
+	if err := RunServer([]string{"--remote", "--transport", "http", "--bundle", "acme/core"}); err == nil {
+		t.Errorf("expected --remote with --transport http to fail")
 	}
-	return buf.String()
+	if err := RunServer([]string{"--remote", "--port", "9090", "--bundle", "acme/core"}); err == nil {
+		t.Errorf("expected --remote with --port to fail")
+	}
+	if err := RunServer([]string{"--remote", "--bundle", "single-segment"}); err == nil {
+		t.Errorf("expected --remote with 1-segment bundle ID to fail")
+	}
 }
 
-func TestProxyRemoteMCP_Output(t *testing.T) {
-	out := captureStderr(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
-
-		go func() {
-			<-ctx.Done()
-		}()
-
-		// Run proxy in background
-		go func() {
-			_ = proxyRemoteMCP("sample-bundle")
-		}()
-		time.Sleep(100 * time.Millisecond)
+func TestResolveMCPToken(t *testing.T) {
+	t.Run("empty flag and empty env", func(t *testing.T) {
+		t.Setenv("OKF_MCP_TOKEN", "")
+		if got := resolveMCPToken(""); got != "" {
+			t.Errorf("resolveMCPToken(\"\") = %q, want empty", got)
+		}
 	})
 
-	if !strings.Contains(out, "Starting OKF MCP Remote Proxy for bundle: sample-bundle") {
-		t.Errorf("expected remote proxy output, got: %s", out)
+	t.Run("uses OKF_MCP_TOKEN when flag omitted", func(t *testing.T) {
+		t.Setenv("OKF_MCP_TOKEN", "env-secret")
+		if got := resolveMCPToken(""); got != "env-secret" {
+			t.Errorf("resolveMCPToken(\"\") = %q, want %q", got, "env-secret")
+		}
+	})
+
+	t.Run("flag overrides OKF_MCP_TOKEN", func(t *testing.T) {
+		t.Setenv("OKF_MCP_TOKEN", "env-secret")
+		if got := resolveMCPToken("flag-secret"); got != "flag-secret" {
+			t.Errorf("resolveMCPToken(\"flag-secret\") = %q, want %q", got, "flag-secret")
+		}
+	})
+
+	t.Run("whitespace-only token treated as empty", func(t *testing.T) {
+		t.Setenv("OKF_MCP_TOKEN", "   ")
+		if got := resolveMCPToken("  "); got != "" {
+			t.Errorf("resolveMCPToken(\"  \") = %q, want empty", got)
+		}
+	})
+}
+
+func TestRunServer_HTTPNonLoopbackRequiresToken(t *testing.T) {
+	t.Setenv("OKF_MCP_TOKEN", "")
+
+	for _, bind := range []string{"0.0.0.0", "", "::"} {
+		t.Run("bind_"+bind, func(t *testing.T) {
+			err := RunServer([]string{
+				"--transport", "http",
+				"--bind", bind,
+				"--port", "0",
+				"--bundle", "../../testdata/bundles/sample",
+			})
+			if err == nil {
+				t.Fatalf("expected RunServer with --bind %q and no token to fail", bind)
+			}
+			if !strings.Contains(err.Error(), "OKF_MCP_TOKEN") {
+				t.Errorf("error = %q, want mention of OKF_MCP_TOKEN", err.Error())
+			}
+		})
+	}
+}
+
+func TestRunServer_HTTPDefaultLoopbackBind(t *testing.T) {
+	t.Setenv("OKF_MCP_TOKEN", "")
+
+	// Occupy a free loopback port so RunServer fails immediately on bind,
+	// confirming it attempts to bind 127.0.0.1:<port> without requiring a token.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to open test listener: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("failed to parse listener addr: %v", err)
+	}
+	if _, err := strconv.Atoi(portStr); err != nil {
+		t.Fatalf("invalid port %q: %v", portStr, err)
+	}
+
+	err = RunServer([]string{
+		"--transport", "http",
+		"--port", portStr,
+		"--bundle", "../../testdata/bundles/sample",
+	})
+	if err == nil {
+		t.Fatalf("expected bind conflict error on occupied loopback port %s", portStr)
+	}
+	wantAddr := net.JoinHostPort("127.0.0.1", portStr)
+	if !strings.Contains(err.Error(), wantAddr) {
+		t.Errorf("expected bind error to reference default loopback address %q, got: %v", wantAddr, err)
+	}
+}
+
+func TestRunServer_OTelInvalidProtocol(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "")
+	err := RunServer([]string{
+		"--otel-endpoint", "http://127.0.0.1:4318",
+		"--otel-protocol", "unsupported",
+		"--bundle", "../../testdata/bundles/sample",
+	})
+	if err == nil {
+		t.Fatalf("expected error for unsupported --otel-protocol, got nil")
+	}
+	if !strings.Contains(err.Error(), "unsupported OTLP protocol") {
+		t.Errorf("error = %q, want mention of unsupported OTLP protocol", err.Error())
+	}
+}
+
+func TestRunServer_OTelSDKDisabledSkipsInvalidProtocol(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	err := RunServer([]string{
+		"--otel-endpoint", "http://127.0.0.1:4318",
+		"--otel-protocol", "unsupported",
+		"--bundle", "/nonexistent/path/for/otel/disabled/test",
+	})
+	if err == nil {
+		t.Fatalf("expected bundle path error, got nil")
+	}
+	if strings.Contains(err.Error(), "OpenTelemetry") {
+		t.Errorf("expected OTEL_SDK_DISABLED=true to bypass OTel init, got: %v", err)
 	}
 }
